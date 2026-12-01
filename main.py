@@ -110,4 +110,18 @@ async def resolve_model() -> str:
         models_page = await ai_client.models.list()
         model_ids = [m.id for m in models_page.data if getattr(m, "id", None)]
 
-        preferred_keywords = ["instant", "8b
+        preferred_keywords = ["instant", "8b", "flash", "gemma", "llama", "qwen"]
+        for kw in preferred_keywords:
+            for mid in model_ids:
+                mid_lower = mid.lower()
+                if kw in mid_lower and "whisper" not in mid_lower and "guard" not in mid_lower:
+                    active_model = mid
+                    print(f"Selected Groq model automatically: {active_model}")
+                    return active_model
+
+        if model_ids:
+            active_model = model_ids[0]
+            print(f"Fallback Groq model selected: {active_model}")
+            return active_model
+
+        raise RuntimeError("No models
