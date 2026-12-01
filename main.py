@@ -1,31 +1,25 @@
-import asyncio
-import os
-import re
-import threading
-import traceback
+import asyncio, os, re, threading, traceback
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import discord
-import httpx
+import discord, httpx
 from openai import AsyncOpenAI
 
 
-def get_required_env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise RuntimeError(f"Missing required environment variable: {name}")
-    return value
+def req_env(k: str) -> str:
+    v = os.environ.get(k, "").strip()
+    if not v:
+        raise RuntimeError(f"Missing env: {k}")
+    return v
 
 
-DISCORD_TOKEN = get_required_env("DISCORD_TOKEN")
-GROQ_API_KEY = get_required_env("GROQ_API_KEY")
-TARGET_CHANNEL_ID = int(get_required_env("TARGET_CHANNEL_ID"))
+DISCORD_TOKEN = req_env("DISCORD_TOKEN")
+GROQ_API_KEY = req_env("GROQ_API_KEY")
+TARGET_CHANNEL_ID = int(req_env("TARGET_CHANNEL_ID"))
 
 http_client = httpx.AsyncClient(
     timeout=httpx.Timeout(10.0, connect=5.0),
     limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
 )
-
 ai_client = AsyncOpenAI(
     api_key=GROQ_API_KEY,
     base_url="https://api.groq.com/openai/v1",
@@ -36,92 +30,159 @@ intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 
-SYSTEM_INSTRUCTION = (
-    "أنت مساعد دردشة عربي طبيعي، خفيف، وسريع في سيرفر ديسكورد. "
-    "تحدث بالعربية بأسلوب سلس وعفوي وقريب من الناس، واجعل ردودك قصيرة ومباشرة "
-    "دون مقدمات طويلة أو تكلف أو إطالة."
-)
-
+SYS_MSG = "أنت مساعد دردشة عربي طبيعي، خفيف، وسريع في ديسكورد. ردك قصير ومباشر وعفوي بدون إطالة."
 active_model: str | None = None
 model_lock = asyncio.Lock()
-chat_history: deque[dict[str, str]] = deque(maxlen=6)
-processed_ids_queue: deque[int] = deque(maxlen=500)
-processed_ids_set: set[int] = set()
+history: deque[dict[str, str]] = deque(maxlen=6)
+seen_q: deque[int] = deque(maxlen=500)
+seen_s: set[int] = set()
 send_lock = asyncio.Lock()
 
 
-class HealthCheckHandler(BaseHTTPRequestHandler):
+class Health(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"Bot is running")
+        self.wfile.write(b"OK")
 
     def do_HEAD(self):
         self.send_response(200)
         self.end_headers()
 
-    def log_message(self, format, *args):
+    def log_message(self, *args):
         return
 
 
-def run_health_server():
+def health_thread():
     port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    server.serve_forever()
+    HTTPServer(("0.0.0.0", port), Health).serve_forever()
 
 
-def mark_and_check_duplicate(msg_id: int) -> bool:
-    if msg_id in processed_ids_set:
+def is_dup(mid: int) -> bool:
+    if mid in seen_s:
         return True
-    if len(processed_ids_queue) == processed_ids_queue.maxlen:
-        oldest = processed_ids_queue.popleft()
-        processed_ids_set.discard(oldest)
-    processed_ids_queue.append(msg_id)
-    processed_ids_set.add(msg_id)
+    if len(seen_q) == seen_q.maxlen:
+        seen_s.discard(seen_q.popleft())
+    seen_q.append(mid)
+    seen_s.add(mid)
     return False
 
 
-async def is_reply_to_bot(message: discord.Message) -> bool:
-    if not message.reference or not client.user:
+async def is_bot_reply(msg: discord.Message) -> bool:
+    if not msg.reference or not client.user:
         return False
-
-    ref_msg = message.reference.resolved
-    if ref_msg is None and message.reference.message_id:
+    ref = msg.reference.resolved
+    if ref is None and msg.reference.message_id:
         try:
-            ref_msg = await message.channel.fetch_message(message.reference.message_id)
+            ref = await msg.channel.fetch_message(msg.reference.message_id)
         except Exception:
             return False
-
-    return bool(ref_msg and ref_msg.author and ref_msg.author.id == client.user.id)
-
-
-def clean_bot_mention(text: str, bot_id: int) -> str:
-    cleaned = re.sub(rf"<@!?{bot_id}>", "", text)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    return bool(ref and ref.author and ref.author.id == client.user.id)
 
 
-async def resolve_model() -> str:
+def strip_mention(txt: str, bot_id: int) -> str:
+    return re.sub(r"\s+", " ", re.sub(rf"<@!?{bot_id}>", "", txt)).strip()
+
+
+async def get_model() -> str:
     global active_model
     async with model_lock:
         if active_model:
             return active_model
-
-        models_page = await ai_client.models.list()
-        model_ids = [m.id for m in models_page.data if getattr(m, "id", None)]
-
-        preferred_keywords = ["instant", "8b", "flash", "gemma", "llama", "qwen"]
-        for kw in preferred_keywords:
-            for mid in model_ids:
-                mid_lower = mid.lower()
-                if kw in mid_lower and "whisper" not in mid_lower and "guard" not in mid_lower:
+        page = await ai_client.models.list()
+        ids = [m.id for m in page.data if getattr(m, "id", None)]
+        for kw in ("instant", "8b", "flash", "gemma", "llama", "qwen"):
+            for mid in ids:
+                low = mid.lower()
+                if kw in low and "whisper" not in low and "guard" not in low:
                     active_model = mid
-                    print(f"Selected Groq model automatically: {active_model}")
+                    print("Model:", active_model)
                     return active_model
-
-        if model_ids:
-            active_model = model_ids[0]
-            print(f"Fallback Groq model selected: {active_model}")
+        if ids:
+            active_model = ids[0]
             return active_model
+        raise RuntimeError("No Groq models available")
 
-        raise RuntimeError("No models
+
+async def ask_groq(prompt: str) -> str:
+    global active_model
+    model = await get_model()
+    msgs = [{"role": "system", "content": SYS_MSG}, *history, {"role": "user", "content": prompt}]
+    try:
+        res = await ai_client.chat.completions.create(model=model, messages=msgs, max_tokens=160, temperature=0.65)
+        return (res.choices[0].message.content or "").strip() if res.choices else ""
+    except Exception as e:
+        if "404" in str(e) or "not exist" in str(e).lower():
+            async with model_lock:
+                active_model = None
+            model = await get_model()
+            res = await ai_client.chat.completions.create(model=model, messages=msgs, max_tokens=160, temperature=0.65)
+            return (res.choices[0].message.content or "").strip() if res.choices else ""
+        raise
+
+
+async def safe_send(msg: discord.Message, text: str):
+    async with send_lock:
+        for i in range(0, len(text), 1900):
+            part = text[i : i + 1900]
+            if i == 0:
+                await msg.reply(part, mention_author=False)
+            else:
+                await msg.channel.send(part)
+
+
+async def watchdog():
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(60)
+        if client.is_closed() or client.latency > 30:
+            print(f"Watchdog: closed={client.is_closed()} latency={client.latency:.2f}s")
+
+
+@client.event
+async def setup_hook():
+    asyncio.create_task(watchdog())
+
+
+@client.event
+async def on_ready():
+    print(f"Ready: {client.user} | Channel: {TARGET_CHANNEL_ID}")
+
+
+@client.event
+async def on_disconnect():
+    print("Disconnected from Discord gateway")
+
+
+@client.event
+async def on_resumed():
+    print("Resumed Discord gateway session")
+
+
+@client.event
+async def on_message(msg: discord.Message):
+    if msg.author.bot or not client.user or msg.channel.id != TARGET_CHANNEL_ID:
+        return
+    if not (client.user in msg.mentions or await is_bot_reply(msg)):
+        return
+    prompt = strip_mention(msg.content, client.user.id)
+    if not prompt or is_dup(msg.id):
+        return
+    try:
+        async with msg.channel.typing():
+            reply = await asyncio.wait_for(ask_groq(prompt), timeout=12)
+        if not reply:
+            return
+        history.append({"role": "user", "content": prompt})
+        history.append({"role": "assistant", "content": reply})
+        await safe_send(msg, reply)
+    except asyncio.TimeoutError:
+        await msg.reply("تأخر الرد شوي، جرّب مرة ثانية.", mention_author=False)
+    except Exception as e:
+        print(f"Error on {msg.id}: {e}")
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    threading.Thread(target=health_thread, daemon=True).start()
+    client.run(DISCORD_TOKEN, reconnect=True)
