@@ -44,6 +44,8 @@ SYSTEM_INSTRUCTION = (
 active_model: str | None = None
 model_lock = asyncio.Lock()
 chat_history: deque[dict[str, str]] = deque(maxlen=6)
+processed_ids_queue: deque[int] = deque(maxlen=500)
+processed_ids_set: set[int] = set()
 send_lock = asyncio.Lock()
 
 
@@ -66,6 +68,17 @@ def run_health_server():
     port = int(os.environ.get("PORT", "10000"))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
     server.serve_forever()
+
+
+def mark_and_check_duplicate(msg_id: int) -> bool:
+    if msg_id in processed_ids_set:
+        return True
+    if len(processed_ids_queue) == processed_ids_queue.maxlen:
+        oldest = processed_ids_queue.popleft()
+        processed_ids_set.discard(oldest)
+    processed_ids_queue.append(msg_id)
+    processed_ids_set.add(msg_id)
+    return False
 
 
 async def resolve_model() -> str:
@@ -151,6 +164,9 @@ async def on_message(message: discord.Message):
 
     content = message.content.strip()
     if not content:
+        return
+
+    if mark_and_check_duplicate(message.id):
         return
 
     try:
