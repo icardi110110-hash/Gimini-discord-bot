@@ -1,7 +1,6 @@
 import asyncio
 import os
 import threading
-import time
 import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import discord
@@ -27,8 +26,8 @@ intents.message_content = True
 client = discord.Client(intents=intents)
 
 SYSTEM_INSTRUCTION = (
-    "أنت مساعد سريع ومباشر في سيرفر ديسكورد عربي. "
-    "أجب بالعربية فوراً وبشكل مختصر جداً دون تفصيل طويل أو مقدمات."
+    "أنت بوت دردشة عربي سريع ومباشر. "
+    "رد بكلمات قليلة وطبيعية وفورية دون مقدمات أو تفصيل."
 )
 
 
@@ -53,43 +52,18 @@ def run_health_server():
     server.serve_forever()
 
 
-def build_fast_config() -> types.GenerateContentConfig:
-    try:
-        thinking = types.ThinkingConfig(thinking_level="low")
-        return types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            max_output_tokens=220,
-            temperature=0.6,
-            thinking_config=thinking,
-        )
-    except Exception:
-        return types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            max_output_tokens=220,
-            temperature=0.6,
-        )
-
-
-FAST_CONFIG = build_fast_config()
-
-
 def generate_gemini_reply(prompt: str) -> str:
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            response = ai_client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=prompt,
-                config=FAST_CONFIG,
-            )
-            return (response.text or "").strip()
-        except Exception as exc:
-            msg = str(exc)
-            is_transient = "503" in msg or "UNAVAILABLE" in msg or "429" in msg
-            if is_transient and attempt < max_retries - 1:
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            raise
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        max_output_tokens=120,
+        temperature=0.5,
+    )
+    response = ai_client.models.generate_content(
+        model="gemini-3.8-flash",
+        contents=prompt,
+        config=config,
+    )
+    return (response.text or "").strip()
 
 
 async def send_long_message(message: discord.Message, text: str):
@@ -120,13 +94,19 @@ async def on_message(message: discord.Message):
 
     try:
         async with message.channel.typing():
-            reply = await asyncio.to_thread(generate_gemini_reply, content)
+            reply = await asyncio.wait_for(
+                asyncio.to_thread(generate_gemini_reply, content),
+                timeout=20,
+            )
 
         if not reply:
             print("Gemini returned an empty response.")
             return
 
         await send_long_message(message, reply)
+    except asyncio.TimeoutError:
+        print(f"Timeout while generating reply for message {message.id} (>20s).")
+        await message.reply("تأخر الرد أكثر من المعتاد، جرّب ترسل مرة ثانية.", mention_author=False)
     except Exception as exc:
         print(f"Error while handling message {message.id}: {exc}")
         traceback.print_exc()
