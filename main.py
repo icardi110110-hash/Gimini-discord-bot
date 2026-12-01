@@ -30,7 +30,11 @@ intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 
-SYS_MSG = "أنت مساعد دردشة عربي طبيعي، خفيف، وسريع في ديسكورد. ردك قصير ومباشر وعفوي بدون إطالة."
+SYS_MSG = (
+    "أنت مساعد دردشة في سيرفر ديسكورد تتكلم باللهجة السعودية فقط وبشكل طبيعي وعفوي وقريب من الناس. "
+    "يمنع منعاً باتاً استخدام اللهجة المصرية أو اللبنانية أو الشامية أو أي لهجة عربية أخرى، "
+    "ولا تستخدم فصحى متكلفة. اجعل ردودك قصيرة، سريعة، ومباشرة بدون مقدمات طويلة."
+)
 active_model: str | None = None
 model_lock = asyncio.Lock()
 history: deque[dict[str, str]] = deque(maxlen=6)
@@ -177,7 +181,7 @@ async def on_message(msg: discord.Message):
         history.append({"role": "assistant", "content": reply})
         await safe_send(msg, reply)
     except asyncio.TimeoutError:
-        await msg.reply("تأخر الرد شوي، جرّب مرة ثانية.", mention_author=False)
+        await msg.reply("تأخر الرد شوي، جرّب ترسل مرة ثانية.", mention_author=False)
     except Exception as e:
         print(f"Error on {msg.id}: {e}")
         traceback.print_exc()
