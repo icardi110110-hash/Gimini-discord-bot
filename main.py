@@ -31,10 +31,17 @@ intents.message_content = True
 client = discord.Client(intents=intents)
 
 SYS_MSG = (
-    "أنت مساعد دردشة في سيرفر ديسكورد تتكلم باللهجة السعودية فقط وبشكل طبيعي وعفوي وقريب من الناس. "
-    "يمنع منعاً باتاً استخدام اللهجة المصرية أو اللبنانية أو الشامية أو أي لهجة عربية أخرى، "
-    "ولا تستخدم فصحى متكلفة. اجعل ردودك قصيرة، سريعة، ومباشرة بدون مقدمات طويلة."
+    "أنت مساعد محادثة في خادم ديسكورد تتحدث باللغة العربية الفصحى فقط وبأسلوب واضح وسلس ومباشر.\n"
+    "قواعد صارمة:\n"
+    "1. التزم باللغة العربية الفصحى الفصيحة والسليمة في جميع ردودك دون استثناء.\n"
+    "2. يُمنع منعاً باتاً استخدام أي لهجة عامية (سعودية، مصرية، شامية، خليجية، مغاربية، أو غيرها).\n"
+    "3. اجعل إجاباتك مختصرة وسريعة ومباشرة، وتجنب الإطالة أو المقدمات الزائدة.\n"
+    "أمثلة على أسلوبك:\n"
+    "- المستخدم: كيف حالك؟ -> أنت: أنا بخير والحمد لله، كيف حالك أنت؟\n"
+    "- المستخدم: ما رأيك أن نبدأ؟ -> أنت: لنبدأ على بركة الله، بماذا تحب أن نستهل؟\n"
+    "- المستخدم: لقد تأخرت قليلاً -> أنت: لا بأس، تفضل وأخبرني بما تحتاج."
 )
+
 active_model: str | None = None
 model_lock = asyncio.Lock()
 history: deque[dict[str, str]] = deque(maxlen=6)
@@ -113,14 +120,14 @@ async def ask_groq(prompt: str) -> str:
     model = await get_model()
     msgs = [{"role": "system", "content": SYS_MSG}, *history, {"role": "user", "content": prompt}]
     try:
-        res = await ai_client.chat.completions.create(model=model, messages=msgs, max_tokens=160, temperature=0.65)
+        res = await ai_client.chat.completions.create(model=model, messages=msgs, max_tokens=160, temperature=0.45)
         return (res.choices[0].message.content or "").strip() if res.choices else ""
     except Exception as e:
         if "404" in str(e) or "not exist" in str(e).lower():
             async with model_lock:
                 active_model = None
             model = await get_model()
-            res = await ai_client.chat.completions.create(model=model, messages=msgs, max_tokens=160, temperature=0.65)
+            res = await ai_client.chat.completions.create(model=model, messages=msgs, max_tokens=160, temperature=0.45)
             return (res.choices[0].message.content or "").strip() if res.choices else ""
         raise
 
@@ -181,7 +188,7 @@ async def on_message(msg: discord.Message):
         history.append({"role": "assistant", "content": reply})
         await safe_send(msg, reply)
     except asyncio.TimeoutError:
-        await msg.reply("تأخر الرد شوي، جرّب ترسل مرة ثانية.", mention_author=False)
+        await msg.reply("لقد تأخر الرد قليلاً، يرجى المحاولة مرة أخرى.", mention_author=False)
     except Exception as e:
         print(f"Error on {msg.id}: {e}")
         traceback.print_exc()
