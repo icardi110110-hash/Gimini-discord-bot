@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import threading
 import traceback
 from collections import deque
@@ -81,6 +82,25 @@ def mark_and_check_duplicate(msg_id: int) -> bool:
     return False
 
 
+async def is_reply_to_bot(message: discord.Message) -> bool:
+    if not message.reference or not client.user:
+        return False
+
+    ref_msg = message.reference.resolved
+    if ref_msg is None and message.reference.message_id:
+        try:
+            ref_msg = await message.channel.fetch_message(message.reference.message_id)
+        except Exception:
+            return False
+
+    return bool(ref_msg and ref_msg.author and ref_msg.author.id == client.user.id)
+
+
+def clean_bot_mention(text: str, bot_id: int) -> str:
+    cleaned = re.sub(rf"<@!?{bot_id}>", "", text)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 async def resolve_model() -> str:
     global active_model
     async with model_lock:
@@ -150,37 +170,67 @@ async def send_reply_safely(message: discord.Message, text: str):
                 await message.channel.send(part)
 
 
+async def connection_watchdog():
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(60)
+        if client.is_closed() or client.latency > 30:
+            print(f"Watchdog warning: closed={client.is_closed()}, latency={client.latency:.2f}s")
+
+
+@client.event
+async def setup_hook():
+    asyncio.create_task(connection_watchdog())
+
+
 @client.event
 async def on_ready():
     print(f"Bot ready: {client.user} (ID: {client.user.id}) | Target channel: {TARGET_CHANNEL_ID}")
 
 
 @client.event
+async def on_disconnect():
+    print("Discord gateway disconnected, waiting for reconnect...")
+
+
+@client.event
+async def on_resumed():
+    print("Discord gateway session resumed.")
+
+
+@client.event
 async def on_message(message: discord.Message):
-    if message.author.bot:
+    if message.author.bot or not client.user:
         return
     if message.channel.id != TARGET_CHANNEL_ID:
         return
 
-    content = message.content.strip()
+    is_mentioned = client.user in message.mentions
+    is_reply = await is_reply_to_bot(message)
+    if not (is_mentioned or is_reply):
+        return
+
+    content = clean_bot_mention(message.content, client.user.id)
     if not content:
         return
 
     if mark_and_check_duplicate(message.id):
         return
 
+    print(f"Received message {message.id} from {message.author}: {content[:40]}")
     try:
         async with message.channel.typing():
             reply = await asyncio.wait_for(generate_fast_reply(content), timeout=12)
 
         if not reply:
-            print("Empty reply received from model.")
+            print(f"Empty reply received for message {message.id}.")
             return
 
         chat_history.append({"role": "user", "content": content})
         chat_history.append({"role": "assistant", "content": reply})
 
         await send_reply_safely(message, reply)
+        print(f"Replied to message {message.id} successfully.")
     except asyncio.TimeoutError:
         print(f"Timeout (>12s) while replying to message {message.id}.")
         await message.reply("تأخر الرد شوي، جرّب ترسل مرة ثانية.", mention_author=False)
@@ -190,5 +240,4 @@ async def on_message(message: discord.Message):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=run_health_server, daemon=True).start()
-    client.run(DISCORD_TOKEN)
+    threading.Thread(target=run
