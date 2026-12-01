@@ -2,10 +2,11 @@ import asyncio
 import os
 import threading
 import traceback
+from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import discord
-from google import genai
-from google.genai import types
+import httpx
+from openai import AsyncOpenAI
 
 
 def get_required_env(name: str) -> str:
@@ -16,19 +17,36 @@ def get_required_env(name: str) -> str:
 
 
 DISCORD_TOKEN = get_required_env("DISCORD_TOKEN")
-GEMINI_API_KEY = get_required_env("GEMINI_API_KEY")
+GROQ_API_KEY = get_required_env("GROQ_API_KEY")
 TARGET_CHANNEL_ID = int(get_required_env("TARGET_CHANNEL_ID"))
 
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
+http_client = httpx.AsyncClient(
+    timeout=httpx.Timeout(10.0, connect=5.0),
+    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+)
+
+ai_client = AsyncOpenAI(
+    api_key=GROQ_API_KEY,
+    base_url="https://api.groq.com/openai/v1",
+    http_client=http_client,
+)
 
 intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 
 SYSTEM_INSTRUCTION = (
-    "أنت بوت دردشة عربي سريع ومباشر. "
-    "رد بكلمات قليلة وطبيعية وفورية دون مقدمات أو تفصيل."
+    "أنت مساعد دردشة عربي طبيعي، خفيف، وسريع في سيرفر ديسكورد. "
+    "تحدث بالعربية بأسلوب سلس وعفوي وقريب من الناس، واجعل ردودك قصيرة ومباشرة "
+    "دون مقدمات طويلة أو تكلف أو إطالة."
 )
+
+PRIMARY_MODEL = "llama-3.1-8b-instant"
+FALLBACK_MODEL = "llama-3.3-70b-versatile"
+
+# يحتفظ بآخر 6 رسائل فقط للحفاظ على السلاسة دون إبطاء الطلب
+chat_history: deque[dict[str, str]] = deque(maxlen=6)
+send_lock = asyncio.Lock()
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -52,28 +70,41 @@ def run_health_server():
     server.serve_forever()
 
 
-def generate_gemini_reply(prompt: str) -> str:
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
-        max_output_tokens=120,
-        temperature=0.5,
+async def request_completion(model: str, messages: list[dict[str, str]]) -> str:
+    completion = await ai_client.chat.completions.create(
+        model=model,
+        messages=messages,
+        max_tokens=160,
+        temperature=0.65,
     )
-    response = ai_client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config=config,
-    )
-    return (response.text or "").strip()
+    content = completion.choices[0].message.content if completion.choices else ""
+    return (content or "").strip()
 
 
-async def send_long_message(message: discord.Message, text: str):
+async def generate_fast_reply(prompt: str) -> str:
+    messages = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
+    messages.extend(list(chat_history))
+    messages.append({"role": "user", "content": prompt})
+
+    try:
+        reply = await request_completion(PRIMARY_MODEL, messages)
+        if reply:
+            return reply
+    except Exception as exc:
+        print(f"Primary model ({PRIMARY_MODEL}) failed, switching to fallback: {exc}")
+
+    return await request_completion(FALLBACK_MODEL, messages)
+
+
+async def send_reply_safely(message: discord.Message, text: str):
     max_len = 1900
-    for start in range(0, len(text), max_len):
-        part = text[start : start + max_len]
-        if start == 0:
-            await message.reply(part, mention_author=False)
-        else:
-            await message.channel.send(part)
+    async with send_lock:
+        for start in range(0, len(text), max_len):
+            part = text[start : start + max_len]
+            if start == 0:
+                await message.reply(part, mention_author=False)
+            else:
+                await message.channel.send(part)
 
 
 @client.event
@@ -94,19 +125,19 @@ async def on_message(message: discord.Message):
 
     try:
         async with message.channel.typing():
-            reply = await asyncio.wait_for(
-                asyncio.to_thread(generate_gemini_reply, content),
-                timeout=20,
-            )
+            reply = await asyncio.wait_for(generate_fast_reply(content), timeout=12)
 
         if not reply:
-            print("Gemini returned an empty response.")
+            print("Empty reply received from model.")
             return
 
-        await send_long_message(message, reply)
+        chat_history.append({"role": "user", "content": content})
+        chat_history.append({"role": "assistant", "content": reply})
+
+        await send_reply_safely(message, reply)
     except asyncio.TimeoutError:
-        print(f"Timeout while generating reply for message {message.id} (>20s).")
-        await message.reply("تأخر الرد أكثر من المعتاد، جرّب ترسل مرة ثانية.", mention_author=False)
+        print(f"Timeout (>12s) while replying to message {message.id}.")
+        await message.reply("تأخر الرد شوي، جرّب ترسل مرة ثانية.", mention_author=False)
     except Exception as exc:
         print(f"Error while handling message {message.id}: {exc}")
         traceback.print_exc()
