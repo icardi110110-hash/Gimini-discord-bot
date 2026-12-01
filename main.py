@@ -41,10 +41,8 @@ SYSTEM_INSTRUCTION = (
     "دون مقدمات طويلة أو تكلف أو إطالة."
 )
 
-PRIMARY_MODEL = "llama-3.1-8b-instant"
-FALLBACK_MODEL = "llama-3.3-70b-versatile"
-
-# يحتفظ بآخر 6 رسائل فقط للحفاظ على السلاسة دون إبطاء الطلب
+active_model: str | None = None
+model_lock = asyncio.Lock()
 chat_history: deque[dict[str, str]] = deque(maxlen=6)
 send_lock = asyncio.Lock()
 
@@ -70,30 +68,62 @@ def run_health_server():
     server.serve_forever()
 
 
-async def request_completion(model: str, messages: list[dict[str, str]]) -> str:
-    completion = await ai_client.chat.completions.create(
-        model=model,
-        messages=messages,
-        max_tokens=160,
-        temperature=0.65,
-    )
-    content = completion.choices[0].message.content if completion.choices else ""
-    return (content or "").strip()
+async def resolve_model() -> str:
+    global active_model
+    async with model_lock:
+        if active_model:
+            return active_model
+
+        models_page = await ai_client.models.list()
+        model_ids = [m.id for m in models_page.data if getattr(m, "id", None)]
+
+        preferred_keywords = ["instant", "8b", "flash", "gemma", "llama", "qwen"]
+        for kw in preferred_keywords:
+            for mid in model_ids:
+                if kw in mid.lower() and "whisper" not in mid.lower() and "guard" not in mid.lower():
+                    active_model = mid
+                    print(f"Selected Groq model automatically: {active_model}")
+                    return active_model
+
+        if model_ids:
+            active_model = model_ids[0]
+            print(f"Fallback Groq model selected: {active_model}")
+            return active_model
+
+        raise RuntimeError("No models returned from Groq models.list().")
 
 
 async def generate_fast_reply(prompt: str) -> str:
+    global active_model
+    model_name = await resolve_model()
+
     messages = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
     messages.extend(list(chat_history))
     messages.append({"role": "user", "content": prompt})
 
     try:
-        reply = await request_completion(PRIMARY_MODEL, messages)
-        if reply:
-            return reply
+        completion = await ai_client.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            max_tokens=160,
+            temperature=0.65,
+        )
+        content = completion.choices[0].message.content if completion.choices else ""
+        return (content or "").strip()
     except Exception as exc:
-        print(f"Primary model ({PRIMARY_MODEL}) failed, switching to fallback: {exc}")
-
-    return await request_completion(FALLBACK_MODEL, messages)
+        if "404" in str(exc) or "not exist" in str(exc).lower():
+            async with model_lock:
+                active_model = None
+            retry_model = await resolve_model()
+            completion = await ai_client.chat.completions.create(
+                model=retry_model,
+                messages=messages,
+                max_tokens=160,
+                temperature=0.65,
+            )
+            content = completion.choices[0].message.content if completion.choices else ""
+            return (content or "").strip()
+        raise
 
 
 async def send_reply_safely(message: discord.Message, text: str):
