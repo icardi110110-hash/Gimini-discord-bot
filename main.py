@@ -1,6 +1,7 @@
 import asyncio
 import os
 import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import discord
@@ -73,12 +74,22 @@ FAST_CONFIG = build_fast_config()
 
 
 def generate_gemini_reply(prompt: str) -> str:
-    response = ai_client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config=FAST_CONFIG,
-    )
-    return (response.text or "").strip()
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            response = ai_client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents=prompt,
+                config=FAST_CONFIG,
+            )
+            return (response.text or "").strip()
+        except Exception as exc:
+            msg = str(exc)
+            is_transient = "503" in msg or "UNAVAILABLE" in msg or "429" in msg
+            if is_transient and attempt < max_retries - 1:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
 
 
 async def send_long_message(message: discord.Message, text: str):
