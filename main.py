@@ -3,7 +3,7 @@ import os
 import re
 import threading
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import discord
 import httpx
@@ -17,9 +17,19 @@ def req_env(name: str) -> str:
     return val
 
 
+def opt_int_env(name: str) -> int | None:
+    val = os.environ.get(name, "").strip()
+    if not val:
+        return None
+    try:
+        return int(val)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid integer in env var {name}: {val}") from exc
+
+
 DISCORD_TOKEN = req_env("DISCORD_TOKEN")
 GROQ_API_KEY = req_env("GROQ_API_KEY")
-TARGET_CHANNEL_ID = int(req_env("TARGET_CHANNEL_ID"))
+TARGET_CHANNEL_ID = opt_int_env("TARGET_CHANNEL_ID")
 
 http_client = httpx.AsyncClient(
     timeout=httpx.Timeout(10.0, connect=5.0),
@@ -46,12 +56,26 @@ SYS_MSG = (
     "5. اجعل ردودك مختصرة وحيوية ومناسبة لسياق الحوار."
 )
 
+MAX_TRACKED_CHANNELS = 200
 active_model: str | None = None
 model_lock = asyncio.Lock()
-history: deque[dict[str, str]] = deque(maxlen=6)
+channel_histories: OrderedDict[int, deque[dict[str, str]]] = OrderedDict()
 seen_q: deque[int] = deque(maxlen=500)
 seen_s: set[int] = set()
 send_lock = asyncio.Lock()
+
+
+def get_channel_history(channel_id: int) -> deque[dict[str, str]]:
+    if channel_id in channel_histories:
+        channel_histories.move_to_end(channel_id)
+        return channel_histories[channel_id]
+
+    if len(channel_histories) >= MAX_TRACKED_CHANNELS:
+        channel_histories.popitem(last=False)
+
+    q: deque[dict[str, str]] = deque(maxlen=6)
+    channel_histories[channel_id] = q
+    return q
 
 
 class Health(BaseHTTPRequestHandler):
@@ -69,7 +93,7 @@ class Health(BaseHTTPRequestHandler):
 
 
 def health_thread():
-    port = int(os.environ.get("PORT", "10000"))
+    port = opt_int_env("PORT") or 10000
     server = HTTPServer(("0.0.0.0", port), Health)
     server.serve_forever()
 
@@ -128,11 +152,12 @@ async def get_model() -> str:
         raise RuntimeError("No Groq models available")
 
 
-async def ask_groq(prompt: str) -> str:
+async def ask_groq(channel_id: int, prompt: str) -> str:
     global active_model
     model = await get_model()
+    hist = get_channel_history(channel_id)
     messages = [{"role": "system", "content": SYS_MSG}]
-    messages.extend(list(history))
+    messages.extend(list(hist))
     messages.append({"role": "user", "content": prompt})
 
     try:
@@ -192,7 +217,7 @@ async def setup_hook():
 
 @client.event
 async def on_ready():
-    print(f"Ready: {client.user} | Channel: {TARGET_CHANNEL_ID}")
+    print(f"Ready: {client.user} | Servers: {len(client.guilds)} | Mode: ALL CHATS & SERVERS")
 
 
 @client.event
@@ -209,27 +234,28 @@ async def on_resumed():
 async def on_message(msg: discord.Message):
     if msg.author.bot or not client.user:
         return
-    if msg.channel.id != TARGET_CHANNEL_ID:
-        return
 
+    is_dm = msg.guild is None
     mentioned = client.user in msg.mentions
     replied = await is_bot_reply(msg)
-    if not (mentioned or replied):
+
+    if not (is_dm or mentioned or replied):
         return
 
-    prompt = strip_mention(msg.content, client.user.id)
+    prompt = strip_mention(msg.content, client.user.id) if mentioned else msg.content.strip()
     if not prompt or is_dup(msg.id):
         return
 
     try:
         async with msg.channel.typing():
-            reply = await asyncio.wait_for(ask_groq(prompt), timeout=12)
+            reply = await asyncio.wait_for(ask_groq(msg.channel.id, prompt), timeout=12)
 
         if not reply:
             return
 
-        history.append({"role": "user", "content": prompt})
-        history.append({"role": "assistant", "content": reply})
+        hist = get_channel_history(msg.channel.id)
+        hist.append({"role": "user", "content": prompt})
+        hist.append({"role": "assistant", "content": reply})
         await safe_send(msg, reply)
     except asyncio.TimeoutError:
         await msg.reply(
